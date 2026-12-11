@@ -1,6 +1,15 @@
 package internal
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/cupcakearmy/autorestic/internal/flags"
+	"github.com/stretchr/testify/require"
+)
 
 func TestGetType(t *testing.T) {
 
@@ -90,4 +99,44 @@ func TestBuildRestoreCommand(t *testing.T) {
 	result := buildRestoreCommand(l, "to", "snapshot", []string{"options"})
 	expected := []string{"restore", "--target", "to", "--tag", "ar:location:foo", "snapshot", "options"}
 	assertSliceEqual(t, result, expected)
+}
+
+func TestBackupDryRunPassesDryRunToAutomaticForget(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake restic uses a POSIX shell script")
+	}
+
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "restic.log")
+	t.Setenv("AUTORESTIC_TEST_RESTIC_LOG", logPath)
+	restic := filepath.Join(dir, "restic")
+	require.NoError(t, os.WriteFile(restic, []byte(`#!/bin/sh
+printf '%s\n' "$*" >> "$AUTORESTIC_TEST_RESTIC_LOG"
+`), 0700))
+
+	oldConfig, oldRestic := config, flags.RESTIC_BIN
+	t.Cleanup(func() {
+		config, flags.RESTIC_BIN = oldConfig, oldRestic
+	})
+	config = &Config{
+		Backends: map[string]Backend{
+			"repo": {Type: "local", Path: filepath.Join(dir, "repo")},
+		},
+	}
+	flags.RESTIC_BIN = restic
+	location := Location{
+		name:         "test",
+		From:         []string{dir},
+		To:           []string{"repo"},
+		ForgetOption: LocationForgetPrune,
+		Options:      Options{"forget": {"keep-last": {1}}},
+	}
+
+	require.Empty(t, location.Backup(false, true, ""))
+	log, err := os.ReadFile(logPath)
+	require.NoError(t, err)
+	commands := strings.Split(strings.TrimSpace(string(log)), "\n")
+	require.Len(t, commands, 2)
+	require.Contains(t, commands[0], "backup --dry-run ")
+	require.Equal(t, "forget --tag ar:location:test --prune --dry-run --keep-last 1", commands[1])
 }
